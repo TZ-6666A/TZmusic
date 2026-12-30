@@ -19,6 +19,7 @@ struct HistoryKGe {
   @Local selectedIds: string[] = []
   private audioRenderer: audio.AudioRenderer | null = null
   private previewPlayer: media.AVPlayer | null = null
+  private playbackId: number = 0
   private playFd: number = -1
   private audioStreamInfo: audio.AudioStreamInfo = {
     samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_44100,
@@ -63,13 +64,14 @@ struct HistoryKGe {
     }
   }
 
-  scheduleReleasePlayback(): void {
+  scheduleReleasePlayback(requestId: number): void {
     setTimeout(() => {
-      this.releasePlayback()
+      if (requestId === this.playbackId) this.releasePlayback()
     }, 60)
   }
 
   releasePlayback(): void {
+    this.playbackId++
     if (this.previewPlayer) {
       try { this.previewPlayer.stop(); this.previewPlayer.release() } catch (err) { /* ignore */ }
       this.previewPlayer = null
@@ -85,25 +87,20 @@ struct HistoryKGe {
     this.playingId = ''
   }
 
-  private playWav(item: KSongWork): void {
-    try {
-      const player = media.createAVPlayer()
-      player.then((p: media.AVPlayer) => {
-        p.on('stateChange', (state: string) => {
-          if (state === 'initialized') p.prepare()
-          else if (state === 'prepared') p.play()
-          else if (state === 'completed' || state === 'error') this.releasePlayback()
-        })
-        p.url = 'file://' + item.filePath
-        this.previewPlayer = p
-        this.playingId = item.id
-      }).catch((err: Error) => {
-        console.error('HistoryKGe create player failed: ' + JSON.stringify(err))
-        this.releasePlayback()
-      })
-    } catch (err) {
-      this.releasePlayback()
+  private async playWav(item: KSongWork, requestId: number): Promise<void> {
+    const p: media.AVPlayer = await media.createAVPlayer()
+    if (requestId !== this.playbackId) {
+      await p.release()
+      return
     }
+    this.previewPlayer = p
+    p.on('stateChange', (state: string) => {
+      if (requestId !== this.playbackId) return
+      if (state === 'initialized') p.prepare()
+      else if (state === 'prepared') p.play()
+      else if (state === 'completed' || state === 'error') this.releasePlayback()
+    })
+    p.url = 'file://' + item.filePath
   }
 
   async playWork(item: KSongWork): Promise<void> {
@@ -111,35 +108,50 @@ struct HistoryKGe {
       this.releasePlayback()
       return
     }
+    let requestId: number = this.playbackId
+    let pendingFd: number = -1
     try {
       playerManager.paused()
       this.releasePlayback()
-      const stat = fileIo.statSync(item.filePath)
+      requestId = this.playbackId
+      this.playingId = item.id
+      const stat: fileIo.Stat = await fileIo.stat(item.filePath)
+      if (requestId !== this.playbackId) return
       if (stat.size <= 0) { this.releasePlayback(); return }
       if (item.filePath.endsWith('.wav')) {
-        this.playWav(item)
+        await this.playWav(item, requestId)
         return
       }
-      const file = fileIo.openSync(item.filePath, fileIo.OpenMode.READ_ONLY)
-      this.playFd = file.fd
-      this.playingId = item.id
+      const file: fileIo.File = await fileIo.open(item.filePath, fileIo.OpenMode.READ_ONLY)
+      pendingFd = file.fd
+      if (requestId !== this.playbackId) return
       const renderer = await audio.createAudioRenderer({
         streamInfo: this.audioStreamInfo,
         rendererInfo: this.audioRendererInfo
       })
+      if (requestId !== this.playbackId) {
+        await renderer.release()
+        return
+      }
+      this.playFd = pendingFd
+      pendingFd = -1
       this.audioRenderer = renderer
       let readSize = 0
       renderer.on('writeData', (buffer: ArrayBuffer) => {
-        if (this.playFd < 0) return
+        if (requestId !== this.playbackId || this.playFd < 0) return
         const readLength = fileIo.readSync(this.playFd, buffer)
-        if (readLength <= 0) { this.scheduleReleasePlayback(); return }
+        if (readLength <= 0) { this.scheduleReleasePlayback(requestId); return }
         this.clearBufferTail(buffer, readLength)
         readSize += readLength
-        if (readSize >= stat.size) { this.scheduleReleasePlayback() }
+        if (readSize >= stat.size) { this.scheduleReleasePlayback(requestId) }
       })
       await renderer.start()
     } catch (err) {
-      this.releasePlayback()
+      if (requestId === this.playbackId) this.releasePlayback()
+    } finally {
+      if (pendingFd >= 0) {
+        try { await fileIo.close(pendingFd) } catch (err) { /* ignore */ }
+      }
     }
   }
 

@@ -40,6 +40,7 @@ struct RecordPage {
   private audioCapturer: audio.AudioCapturer | null = null
   private audioRenderer: audio.AudioRenderer | null = null
   private recordPath: string = ''
+  private startingRecording: boolean = false
   private recordFd: number = -1
   private playFd: number = -1
   private timerId: number = -1
@@ -72,6 +73,7 @@ struct RecordPage {
   }
 
   releaseAll(): void {
+    this.startingRecording = false
     this.stopTimers()
     this.releasePlayback()
     if (this.audioCapturer) {
@@ -264,6 +266,9 @@ struct RecordPage {
   }
 
   async startRecording(): Promise<void> {
+    if (this.startingRecording || this.recordState !== 0) return
+    this.startingRecording = true
+    let pendingFd: number = -1
     try {
       this.releasePlayback()
       this.errorText = '正在请求麦克风权限...'
@@ -272,6 +277,7 @@ struct RecordPage {
       const grantStatus = await atManager.requestPermissionsFromUser(
         getContext(this), ['ohos.permission.MICROPHONE']
       )
+      if (!this.startingRecording) return
       if (grantStatus.authResults[0] !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
         this.errorText = '麦克风权限未开启，无法录音'
         return
@@ -279,13 +285,21 @@ struct RecordPage {
 
       this.recordSeconds = 0
       this.errorText = '正在启动录音...'
-      const file = fileIo.openSync(this.recordPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE)
-      this.recordFd = file.fd
+      const file: fileIo.File = await fileIo.open(this.recordPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE)
+      pendingFd = file.fd
+      if (!this.startingRecording) return
 
       const capturer = await audio.createAudioCapturer({
         streamInfo: this.audioStreamInfo,
         capturerInfo: this.audioCapturerInfo
       })
+      if (!this.startingRecording) {
+        await capturer.release()
+        return
+      }
+      this.recordFd = pendingFd
+      pendingFd = -1
+      this.audioCapturer = capturer
       capturer.on('readData', (buffer: ArrayBuffer) => {
         if (this.recordFd >= 0) {
           const boostedBuffer = this.boostPcmBuffer(buffer)
@@ -293,7 +307,7 @@ struct RecordPage {
         }
       })
       await capturer.start()
-      this.audioCapturer = capturer
+      if (!this.startingRecording) return
       this.recordState = 1
       this.errorText = ''
 
@@ -305,6 +319,7 @@ struct RecordPage {
         this.dotVisible = !this.dotVisible
       }, 500)
     } catch (e) {
+      if (!this.startingRecording) return
       this.stopTimers()
       if (this.audioCapturer) {
         try { await this.audioCapturer.release() } catch (err) { /* ignore */ }
@@ -316,6 +331,11 @@ struct RecordPage {
       }
       this.errorText = '录音启动失败，请检查麦克风权限'
       this.recordState = 0
+    } finally {
+      this.startingRecording = false
+      if (pendingFd >= 0) {
+        try { await fileIo.close(pendingFd) } catch (err) { /* ignore */ }
+      }
     }
   }
 
